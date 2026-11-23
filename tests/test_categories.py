@@ -8,12 +8,8 @@ from test_expected_income import database
 
 
 def setup_laundry():
-    with db.conn() as c:
-        c.execute(text("INSERT INTO sinking_funds(name,monthly_amount) VALUES ('Laundry',200) ON CONFLICT(name) DO NOTHING"))
     db.add_transaction("2026-10-01", "Cleaners", 60, category="Laundry")
     db.set_merchant_category("Cleaners", "Laundry")
-    db.set_setting("fund_prior_2026-10_Laundry", 40)
-    db.set_setting("fund_prior_2026-10-01_Laundry", 15)
 
 
 def test_rename_updates_all_records_and_survives_restart(database):
@@ -21,25 +17,16 @@ def test_rename_updates_all_records_and_survives_restart(database):
     db.rename_category("Laundry", "Clothes")
     assert db.get_transactions("2026-10")[0]["category"] == "Clothes"
     assert db.get_merchant_category("Cleaners") == "Clothes"
-    assert db.get_funds() == {"Clothes": 200}
-    assert float(db.get_setting("fund_prior_2026-10_Clothes")) == 40
-    assert float(db.get_setting("fund_prior_2026-10-01_Clothes")) == 15
-    assert db.get_setting("fund_prior_2026-10_Laundry") is None
     db._INITED = False
     db.init_db()
     assert "Laundry" not in db.get_categories()
-    assert db.get_funds() == {"Clothes": 200}
 
 
-@pytest.mark.parametrize("delete_fund", [True, False])
-def test_delete_reassigns_rules_transactions_and_fund(database, delete_fund):
+def test_delete_reassigns_rules_and_transactions(database):
     setup_laundry()
-    db.delete_category("Laundry", "Other", delete_fund)
+    db.delete_category("Laundry", "Other")
     assert db.get_transactions("2026-10")[0]["category"] == "Other"
     assert db.get_merchant_category("Cleaners") == "Other"
-    assert db.get_funds() == ({} if delete_fund else {"Other": 200})
-    assert db.get_setting("fund_prior_2026-10_Laundry") is None
-    assert db.get_setting("fund_prior_2026-10_Other") == (None if delete_fund else "40.0")
 
 
 @pytest.mark.parametrize("name", ["Food", "Pocket Money", "Other"])
@@ -86,29 +73,8 @@ def test_delete_to_food_corrects_rolled_up_silo(database):
     setup_laundry()
     db.set_setting("food_silo_last_update", "2026-10-02")
     db.set_setting("food_silo_balance", 1000)
-    db.delete_category("Laundry", "Food", True)
+    db.delete_category("Laundry", "Food")
     assert float(db.get_setting("food_silo_balance")) == 940
-
-
-def test_delete_merges_funds_and_priors(database):
-    setup_laundry()
-    with db.conn() as c:
-        c.execute(text("INSERT INTO sinking_funds VALUES ('Other',50)"))
-    db.set_setting("fund_prior_2026-10_Other", 10)
-    db.delete_category("Laundry")
-    assert db.get_funds() == {"Other": 250}
-    assert float(db.get_setting("fund_prior_2026-10_Other")) == 50
-
-
-def test_failed_rename_rolls_back_every_change(database):
-    setup_laundry()
-    db.set_setting("fund_prior_2026-10_Laundry", "invalid-number")
-    with pytest.raises(ValueError):
-        db.rename_category("Laundry", "Clothes")
-    assert db.get_transactions("2026-10")[0]["category"] == "Laundry"
-    assert db.get_merchant_category("Cleaners") == "Laundry"
-    assert db.get_funds() == {"Laundry": 200}
-    assert "Clothes" not in db.get_categories()
 
 
 def test_category_management_ui(tmp_path):

@@ -3,7 +3,6 @@
 import calendar
 import os
 import json
-import re
 from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,8 +13,6 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 DEFAULT_CATEGORIES = ["Food", "Protein", "Laundry", "Sports", "Pocket Money", "Outing", "Poker", "Other"]
-
-DEFAULT_FUNDS = {}
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -63,8 +60,6 @@ def _schema():
             share_id INTEGER NOT NULL REFERENCES expense_shares(id))""",
         "CREATE INDEX IF NOT EXISTS idx_share_transaction ON expense_shares(transaction_id)",
         "CREATE INDEX IF NOT EXISTS idx_repayment_share ON split_repayments(share_id)",
-        """CREATE TABLE IF NOT EXISTS sinking_funds (
-            name TEXT PRIMARY KEY, monthly_amount DOUBLE PRECISION NOT NULL)""",
         f"""CREATE TABLE IF NOT EXISTS expected_income (
             id {pk}, date TEXT NOT NULL, label TEXT NOT NULL,
             amount DOUBLE PRECISION NOT NULL CHECK (amount > 0))""",
@@ -153,9 +148,6 @@ def init_db():
                                "ON CONFLICT(name_key) DO NOTHING"),
                           {'n': name, 'k': name.casefold(), 'o': order,
                            's': int(name.casefold() in {'food', 'pocket money', 'other'})})
-            for name, amt in DEFAULT_FUNDS.items():
-                c.execute(text("INSERT INTO sinking_funds(name,monthly_amount) VALUES (:n,:a) "
-                               "ON CONFLICT(name) DO NOTHING"), {'n': name, 'a': amt})
             c.execute(text("INSERT INTO settings(key,value) VALUES ('categories_seeded','1')"))
         # Poker arrived after the first seed; add it once to already-seeded databases too.
         if not _rows(c, "SELECT 1 FROM settings WHERE key='poker_seeded'"):
@@ -478,11 +470,6 @@ def recent_duplicate(sms_hash, connection=None) -> bool:
                       "AND created_at>=:cut LIMIT 1", h=sms_hash, cut=cutoff))
 
 
-def get_funds() -> dict:
-    with conn() as c:
-        return {r["name"]: r["monthly_amount"] for r in _rows(c, "SELECT name, monthly_amount FROM sinking_funds")}
-
-
 def set_balance(amount: float):
     # One transaction, so an SMS landing mid-update is neither lost nor double counted.
     with conn() as c:
@@ -702,7 +689,7 @@ def add_category(name):
                   {"n": name, "k": name.casefold(), "o": order})
 
 
-def _move_category_data(c, old, new, delete_fund=False):
+def _move_category_data(c, old, new):
     # Lock affected transactions before changing their category and food accounting.
     aliases = [r["category"] for r in _rows(c, "SELECT DISTINCT category FROM transactions")
                if r["category"].casefold() == old.casefold()]
@@ -731,27 +718,6 @@ def _move_category_data(c, old, new, delete_fund=False):
                for k, v in mapping.items()} if isinstance(mapping, dict) else {}
     c.execute(text("UPDATE settings SET value=:v WHERE key='merchant_category_map'"),
               {"v": json.dumps(mapping)})
-    funds = _rows(c, "SELECT * FROM sinking_funds")
-    for fund in funds:
-        if fund["name"].casefold() != old.casefold():
-            continue
-        c.execute(text("DELETE FROM sinking_funds WHERE name=:n"), {"n": fund["name"]})
-        if not delete_fund:
-            c.execute(text("INSERT INTO sinking_funds(name,monthly_amount) VALUES (:n,:a) "
-                           "ON CONFLICT(name) DO UPDATE SET monthly_amount=sinking_funds.monthly_amount+excluded.monthly_amount"),
-                      {"n": new, "a": fund["monthly_amount"]})
-    for key, value in settings.items():
-        match = re.fullmatch(r"fund_prior_(\d{4}-\d{2}(?:-\d{2})?)_(.+)", key)
-        if not match or match[2].casefold() != old.casefold():
-            continue
-        c.execute(text("DELETE FROM settings WHERE key=:k"), {"k": key})
-        if not delete_fund:
-            new_key = f"fund_prior_{match[1]}_{new}"
-            existing = _rows(c, "SELECT value FROM settings WHERE key=:k", k=new_key)
-            prior = float(value) + (float(existing[0]["value"]) if existing else 0)
-            c.execute(text("INSERT INTO settings(key,value) VALUES (:k,:v) "
-                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value"),
-                      {"k": new_key, "v": str(prior)})
 
 
 def rename_category(name, new_name):
@@ -768,7 +734,7 @@ def rename_category(name, new_name):
                   {"n": new_name, "k": new_name.casefold(), "o": category["name"]})
 
 
-def delete_category(name, replacement="Other", delete_fund=False):
+def delete_category(name, replacement="Other"):
     with conn() as c:
         _lock_setting(c, "categories_lock")
         category = _category(c, name)
@@ -781,7 +747,7 @@ def delete_category(name, replacement="Other", delete_fund=False):
                 "SELECT 1 FROM transactions t JOIN split_repayments r ON r.credit_id=t.id "
                 "WHERE LOWER(t.category)=LOWER(:n)", n=category["name"]):
             raise ValueError("Repayments cannot be moved to Pocket Money.")
-        _move_category_data(c, category["name"], target["name"], delete_fund)
+        _move_category_data(c, category["name"], target["name"])
         c.execute(text("DELETE FROM categories WHERE name=:n"), {"n": category["name"]})
 
 
@@ -893,7 +859,6 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     if target_daily is None:
         target_daily = float(settings.get("target_daily", 350.0))
     txs = get_transactions(month, today)
-    funds = get_funds()
 
     start_date, end_date = get_cycle_dates(month, today)
     days_in_cycle = (end_date - start_date).days + 1
@@ -904,17 +869,12 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     elif elapsed_days > days_in_cycle:
         elapsed_days = days_in_cycle
 
-    elapsed_frac = elapsed_days / max(days_in_cycle, 1)
-
     # Future-dated entries cannot contribute to spending already incurred.
     txs = [t for t in txs if t["date"] <= str(today)]
 
-    # "Pay from savings" purchases are funded by banked savings, so they stay out of the
-    # cycle's spending (burn/charts) and are drawn from Food savings as a read-time overlay.
-    tagged_cycle = sum(t["amount"] for t in txs if t["direction"] == "debit" and t["from_savings"])
-    debits = sum(t["amount"] for t in txs if t["direction"] == "debit" and not t["from_savings"])
+    # "Pay from savings" purchases stay out of the cycle's spending (burn/charts); the cash
+    # has already left the bank, so it shows up in the lower balance, not here.
     personal_debits = sum(t["personal_amount"] for t in txs if t["direction"] == "debit" and not t["from_savings"])
-    peer_debits = sum(t["amount"] for t in txs if t["direction"] == "debit" and t["is_peer"] and not t["from_savings"])
     received = sum(t['amount'] for t in txs
                    if t['direction'] == 'credit' and t['status'] == 'settled'
                    and t['category'] != 'Pocket Money' and not t['is_repayment'])
@@ -924,39 +884,19 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     balance = current_balance(month, txs, settings, today)
     has_balance = balance is not None
     balance = balance or 0.0
-    expected = get_expected(month, today)
-    incoming = sum(e["amount"] for e in expected)
-
-    fund_prior = {}
-    for name, alloc in funds.items():
-        v = settings.get(f"fund_prior_{month}_{name}")
-        fund_prior[name] = float(v) if v is not None else round(alloc * elapsed_frac)
-
-    fund_spent = {
-        name: fund_prior[name] + sum(t["personal_amount"] for t in txs
-                                     if t["direction"] == "debit" and t["category"] == name
-                                     and (not t["is_peer"] or t['personal_amount'] != t['amount']))
-        for name in funds
-    }
     reserved = 0.0
-    rollover = float(settings.get("rollover_balance", 0.0))
 
     # Food savings = eating discipline only: days × target − food spending, i.e. what you banked
     # by eating under budget. Big "pay from savings" buys do NOT reduce it (they leave your bank
     # balance instead), so eating under target can never read as negative savings.
     food_savings = float(settings.get("food_silo_balance", 0.0))
-    # A tagged buy still shouldn't tank the daily allowance, so neutralise this cycle's tagged
-    # spend — but only up to the savings you've actually banked; overdrawing past the reserve
-    # stops the protection (the verdict can't lie about being cooked).
-    savings_cover = min(tagged_cycle, max(food_savings, 0.0))
-    spendable = balance + savings_cover
-    safe_to_spend = spendable
+    # Spendable is just the cash in the bank: the daily allowance is balance ÷ days left.
+    spendable = balance
+    safe_to_spend = balance
 
     days_remaining = days_in_cycle - elapsed_days
     if days_remaining <= 0:
         days_remaining = 1
-
-    meals_remaining = days_remaining * 2
 
     # The current cash balance already includes money carried over from earlier cycles.
     daily_allowance = spendable / days_remaining
@@ -976,7 +916,6 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     food_remaining_today = target_daily - today_food_spend
     food_silo_after_today = food_savings + target_daily - today_food_spend
 
-    food_balance = balance
     safe_per_meal = daily_allowance / 2
 
     # +1 because if today is the first day, elapsed is 0, but we want to divide by 1 day
@@ -985,15 +924,11 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     days_until_broke = max(balance, 0) / daily_avg if daily_avg > 0 else None
 
     return dict(
-        has_balance=has_balance, incoming=incoming, expected=expected, balance=balance,
-        burn=burn, gross=debits, peer=peer_debits, fund_prior=fund_prior, reserved=reserved,
-        received_offsets=received, personal_spending=personal_debits,
-        food_balance=food_balance, funds=funds, fund_spent=fund_spent,
-        days_remaining=days_remaining, meals_remaining=meals_remaining, days_in_cycle=days_in_cycle,
-        cycle_start=start_date, cycle_end=end_date,
+        has_balance=has_balance, balance=balance, burn=burn, reserved=reserved,
+        received_offsets=received, days_remaining=days_remaining, cycle_start=start_date, cycle_end=end_date,
         days_elapsed=days_elapsed, days_until_broke=days_until_broke,
         safe_per_meal=safe_per_meal, daily_avg=daily_avg, target_daily=target_daily, txs=txs,
-        safe_to_spend=safe_to_spend, daily_allowance=daily_allowance, fun_money=fun_money, rollover=rollover,
+        safe_to_spend=safe_to_spend, daily_allowance=daily_allowance, fun_money=fun_money,
         today_food_spend=today_food_spend, food_rollover=food_savings,
         food_silo_after_today=food_silo_after_today, food_remaining_today=food_remaining_today
     )

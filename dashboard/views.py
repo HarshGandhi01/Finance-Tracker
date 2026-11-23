@@ -395,7 +395,6 @@ def render_settings(db):
 def category_manager(db):
     st.subheader("Categories")
     names = db.get_categories()
-    funds = db.get_funds()
     with st.form("add_category", border=False):
         name = st.text_input("New category", max_chars=24)
         if st.form_submit_button("Add category"):
@@ -429,18 +428,13 @@ def category_manager(db):
                 options = [n for n in names if n != name]
                 replacement = st.selectbox("Move transactions and vendor rules to", options,
                                            index=options.index("Other"))
-                delete_fund = False
-                if name in funds:
-                    choice = st.radio("Sinking fund", ["Move fund to replacement", "Delete fund too"])
-                    delete_fund = choice == "Delete fund too"
-                    st.caption("Moving combines this fund with any existing replacement fund.")
                 confirmed = st.checkbox("Confirm category deletion")
                 if st.form_submit_button("Delete category"):
                     if not confirmed:
                         st.error("Confirm the deletion first.")
                     else:
                         try:
-                            db.delete_category(name, replacement, delete_fund)
+                            db.delete_category(name, replacement)
                             st.rerun()
                         except ValueError as exc:
                             st.error(str(exc))

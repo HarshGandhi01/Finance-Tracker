@@ -97,16 +97,11 @@ class SplitTests(unittest.TestCase):
         db.record_repayment(db.get_splits()[0]['id'], '2026-10-03', 350)
         self.assertEqual(self.metrics()['burn'], 0)
 
-    def test_chart_and_fund_use_personal_share(self):
+    def test_chart_uses_personal_share(self):
         import pandas as pd
-        from sqlalchemy import text
         from dashboard.theme import burn_rate_line
-        with db.conn() as c:
-            c.execute(text("INSERT INTO sinking_funds(name,monthly_amount) VALUES ('Laundry',200) ON CONFLICT(name) DO NOTHING"))
         self.expense(category='Laundry', splits=[('Sam', 350)])
         db.record_repayment(db.get_splits()[0]['id'], '2026-10-03', 350)
-        db.set_setting('fund_prior_2026-10_Laundry', 0)
-        self.assertEqual(self.metrics()['fund_spent']['Laundry'], 250)
         fig = burn_rate_line(pd.DataFrame(db.get_transactions('2026-10')), 350,
                              date(2026, 10, 1), date(2026, 10, 31), date(2026, 10, 3))
         self.assertEqual(list(fig.data[0].y), [0, 0, 250])
