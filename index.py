@@ -62,9 +62,5 @@ async def log_transaction(request: Request, path: str = ""):
     if not ok:
         return {"status": "duplicate"}
 
-    matched = False
-    if parsed["direction"] == "credit":
-        matched = db.match_expected(parsed["amount"], parsed["date"])
-
     return {"status": "logged", "merchant": parsed["merchant"], "amount": parsed["amount"],
-            "direction": parsed["direction"], "category": category, "matched_expected": matched}
+            "direction": parsed["direction"], "category": category}

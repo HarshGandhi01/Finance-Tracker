@@ -110,15 +110,19 @@ def render_overview(db):
     # count in full; as the bank a losing night shows because payouts exceed buy-ins collected.
     poker_txs = [t for t in m["txs"] if t["category"] == "Poker"
                  and (not breakdown_month or t["date"][:7] == breakdown_month)]
-    poker_net = sum(t["personal_amount"] if t["direction"] == "credit" else -t["amount"]
-                    for t in poker_txs)
+    logged_poker = sum(t["personal_amount"] if t["direction"] == "credit" else -t["amount"]
+                       for t in poker_txs)
+    # Your own correction on top of what's logged. Display only: the balance stays real bank cash.
+    poker_key = f"poker_adjust_{breakdown_month or month}"
+    poker_adjust = float(db.get_setting(poker_key, 0))
+    poker_net = logged_poker + poker_adjust
     figures = [
         ("Balance", inr(m["balance"]) if m["has_balance"] else "Not set", "In your account now"),
         ("Food left today", inr(m["food_remaining_today"]), food_caption(m)),
         ("Food savings", inr(m["food_rollover"]), f"{inr(m['food_silo_after_today'])} after today"),
         ("Owed to you", inr(outstanding), "From split bills"),
     ]
-    if poker_txs:
+    if poker_txs or poker_adjust:
         net_str = f"+{inr(poker_net)}" if poker_net > 0 else inr(poker_net)
         figures.append(("Poker", net_str,
                         f"Wins − losses {'this month' if breakdown_month else 'this cycle'}"))
@@ -128,8 +132,9 @@ def render_overview(db):
             f'<small class="stat-caption">{escape(caption)}</small></div>'
             f'<div class="stat-value">{escape(value)}</div></div>'
             for label, value, caption in figures) + "</div>")
-        if poker_txs:
-            poker_breakdown(poker_txs, "this month" if breakdown_month else "this cycle")
+        if poker_txs or poker_adjust:
+            poker_breakdown(db, poker_txs, "this month" if breakdown_month else "this cycle",
+                            poker_key, logged_poker, poker_adjust)
         manual_transaction_editor(db, today)
         if current:
             big_payment_planner(m, today)
@@ -155,7 +160,7 @@ def render_overview(db):
     ledger_col, side_col = st.columns([2, 1], gap="large")
     with ledger_col:
         transaction_list(db, txs, shares_by_tx, month, snapshot["merchant_categories"],
-                         open_debts(snapshot["shares"], today))
+                         snapshot["shares"])
     with side_col:
         repayment_editor(db, snapshot["shares"], snapshot["credits"], today)
         if current:
@@ -204,7 +209,7 @@ def category_breakdown(txs, month_prefix=None):
             for label, amount in sorted(totals.items(), key=lambda item: item[1], reverse=True)))
 
 
-def poker_breakdown(poker_txs, scope_label):
+def poker_breakdown(db, poker_txs, scope_label, key, logged, adjust):
     # Derived live from the ledger's transactions, so edits/deletes/reversals show on next rerun.
     by_day = {}
     for t in poker_txs:
@@ -217,6 +222,16 @@ def poker_breakdown(poker_txs, scope_label):
             f'{("+" + inr(net)) if net > 0 else inr(net)}</b></div>'
             for d, net in sorted(by_day.items(), reverse=True)))
         st.caption("Each day's winnings minus losses, bank nights included.")
+        total = st.number_input(f"Poker total {scope_label} (₹)", value=float(logged + adjust),
+                                step=50.0, format="%.2f", key=f"poker_total_{key}",
+                                help="Type the real number. Negative for a loss.")
+        if adjust:
+            st.caption(f"Logged payments: {inr(logged)}. Your correction: "
+                       f"{'+' if adjust > 0 else ''}{inr(adjust)}.")
+        if st.button("Set poker total", key=f"poker_set_{key}"):
+            db.set_setting(key, round(total - logged, 2))
+            st.session_state["notice"] = f"Poker total set to {inr(total)}."
+            st.rerun()
 
 
 def debits_to_reach(amounts, safe_to_spend, days, threshold):
@@ -540,53 +555,37 @@ def transaction_editor(db, t, cat_options, existing_splits, rules, debts=()):
             credit_debt_splitter(db, t, debts)
 
 
-def open_debts(shares, today):
-    """Shares still owed to you, with what's left on each."""
-    return [{**s, 'left': (s['cents'] - round(s['repaid'] * 100)) / 100} for s in shares
-            if s['date'] <= str(today) and not s['forgiven'] and s['cents'] - round(s['repaid'] * 100) > 0]
-
-
-def credit_debt_splitter(db, t, debts):
-    """One payment, several reasons: e.g. Kyan sends ₹500 = ₹300 he owed + ₹200 poker."""
+def credit_debt_splitter(db, t, shares):
+    """Kyan sends ₹500: type the poker part (₹200), the rest pays off what Kyan owes."""
+    people = {}
+    for s in shares:  # what each person still owes (shares from before this payment)
+        if not s['forgiven'] and s['date'] <= t['date']:
+            people[s['person']] = people.get(s['person'], 0) + s['cents'] / 100 - s['repaid']
     repaid = round(t['amount'] - t['personal_amount'], 2)
-    free = round(t['personal_amount'], 2)
-    st.caption(f"Got {inr(t['amount'], 2)} · {inr(repaid, 2)} repaid debts · "
-               f"{inr(free, 2)} counts as {t['category']}")
-    if repaid > 0 and st.button("Undo debt repayments", key=f"unlink_{t['id']}"):
-        db.unlink_repayment(t['id'])
-        st.session_state['notice'] = 'Repayments removed. The full amount counts as income again.'
-        st.rerun()
-    debts = [d for d in debts if d['date'] <= t['date']]
-    if free <= 0 or not debts:
+    if not people:
         return
-    by_id = {d['id']: d for d in debts}
-    picked = st.multiselect(
-        "Part of this paid back money owed", list(by_id), key=f"debts_{t['id']}",
-        format_func=lambda i: f"{by_id[i]['person']} · {inr(by_id[i]['left'], 2)} for {by_id[i]['merchant']}",
-        placeholder="Pick what it covered")
-    parts, left = [], free
-    for i in picked:
-        amount = st.number_input(f"From {by_id[i]['person']} for {by_id[i]['merchant']} (₹)",
-                                 min_value=0.0, max_value=float(by_id[i]['left']),
-                                 value=float(min(by_id[i]['left'], max(left, 0))), step=1.0,
-                                 format="%.2f", key=f"debt_amt_{t['id']}_{i}")
-        parts.append((i, amount))
-        left = round(left - amount, 2)
-    if not picked:
-        return
-    if left < 0:
-        st.error(f"That's {inr(-left, 2)} more than this payment has left.")
-    else:
-        st.caption(f"{inr(left, 2)} stays as {t['category']}.")
-    if st.button("Save repayments", key=f"apply_{t['id']}", type="primary",
-                 disabled=left < 0 or not any(a > 0 for _, a in parts)):
+    names = sorted(people, key=lambda p: (p.casefold() not in t['merchant'].casefold(), p))
+    person = st.selectbox("Who sent this", names, key=f"payer_{t['id']}")
+    owes = round(people[person], 2)
+    kept_cat = 'Poker' if 'Poker' in db.get_categories() else t['category']
+    kept = st.number_input(f"How much of it was {kept_cat.lower()} (₹)", min_value=0.0,
+                           max_value=float(t['amount']), step=10.0, format="%.2f",
+                           value=float(t['personal_amount'] if repaid else max(t['amount'] - owes, 0)),
+                           key=f"kept_{t['id']}_{person}")
+    rest = round(t['amount'] - kept, 2)
+    st.caption(f"{inr(rest, 2)} pays off what {person} owes "
+               f"({inr(owes, 2)} still owed, oldest first).")
+    if st.button("Save", key=f"apply_{t['id']}", type="primary"):
         try:
-            db.apply_credit(t['id'], [(i, a) for i, a in parts if a > 0])
-            st.session_state['notice'] = 'Repayments saved.'
+            db.split_payment(t['id'], kept, person, kept_cat)
+            st.session_state['notice'] = f"Saved: {inr(kept)} {kept_cat.lower()}, {inr(rest)} repaid."
             st.session_state.pop('ledger_edit', None)
             st.rerun()
         except ValueError as exc:
             st.error(str(exc))
+    if repaid and st.button("Undo", key=f"unlink_{t['id']}", help="Count the whole payment as income again"):
+        db.unlink_repayment(t['id'])
+        st.rerun()
 
 
 @st.fragment
@@ -641,7 +640,7 @@ def repayment_editor(db, shares, received_credits, today):
                        and s['cents'] - round(s['repaid'] * 100) > 0]
         st.metric("Outstanding across all cycles", inr(sum(s['cents'] / 100 - s['repaid'] for s in outstanding), 2))
         st.caption("Link repayments already in your records to avoid adding the money twice. "
-                   "One payment can cover several debts; open it in Transactions to split it.")
+                   "Got one payment for a debt plus poker? Open it in Transactions and type the poker part.")
         if not outstanding:
             st.caption("Nobody owes you anything. Split a payment from its edit menu to track it here.")
         else:

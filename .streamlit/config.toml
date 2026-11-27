@@ -1,20 +1,8 @@
+# Neon Ledger is dark-only: one theme, so Streamlit offers no light/dark switch.
 [theme]
 base = "dark"
 font = "'Schibsted Grotesk':https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400..900&display=swap"
 baseRadius = "small"
-primaryColor = "#7C5CFF"
-backgroundColor = "#0B0A14"
-secondaryBackgroundColor = "#15131F"
-textColor = "#F2F0FF"
-
-# Neon Ledger is dark-only: light mirrors dark so the app stays dark regardless of system preference.
-[theme.light]
-primaryColor = "#7C5CFF"
-backgroundColor = "#0B0A14"
-secondaryBackgroundColor = "#15131F"
-textColor = "#F2F0FF"
-
-[theme.dark]
 primaryColor = "#7C5CFF"
 backgroundColor = "#0B0A14"
 secondaryBackgroundColor = "#15131F"

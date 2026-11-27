@@ -51,7 +51,6 @@ class BudgetCycleTests(unittest.TestCase):
         self.assertEqual(m['days_remaining'], 23)
         self.assertEqual(m['balance'], 7355)
         self.assertAlmostEqual(m['daily_allowance'], m['safe_to_spend'] / 23)
-        self.assertAlmostEqual(m['fun_money'], m['daily_allowance'] - 350)
 
     def test_next_receipt_closes_previous_cycle_without_overlap(self):
         self.receipt()
@@ -74,8 +73,6 @@ class BudgetCycleTests(unittest.TestCase):
         self.assertEqual(m['days_remaining'], 30)
         self.assertEqual(m['days_elapsed'], 2)
         self.assertAlmostEqual(m['daily_allowance'], m['balance'] / 30)
-        self.assertAlmostEqual(m['fun_money'], m['balance'] / 30 - 350)
-        self.assertAlmostEqual(m['safe_per_meal'], m['balance'] / 60)
         self.assertEqual(m['daily_avg'], 891)
         self.assertAlmostEqual(m['days_until_broke'], 7355 / 891)
         self.assertEqual(m['safe_to_spend'], m['balance'])
@@ -108,7 +105,6 @@ class BudgetCycleTests(unittest.TestCase):
         self.receipt('2026-10-02')
         db.set_balance(3100)
         m = db.compute_metrics('2026-10-02', date(2026, 10, 2))
-        self.assertEqual(m['reserved'], 0)
         self.assertEqual(m['safe_to_spend'], 3100)
         self.assertEqual(m['daily_allowance'], 100)
 
@@ -146,7 +142,6 @@ class BudgetCycleTests(unittest.TestCase):
         db.add_transaction('2026-10-01', 'Spending', 200)
         db.add_transaction('2026-10-02', 'Pending', 100, direction='credit', status='pending')
         db.add_transaction('2026-10-03', 'Future', 100, direction='credit')
-        db.add_expected('2026-10-05', 'Expected', 100)
         self.assertEqual(db.compute_metrics('2026-10-01', date(2026, 10, 2))['daily_avg'], 100)
 
     def test_chart_offsets_received_credits(self):

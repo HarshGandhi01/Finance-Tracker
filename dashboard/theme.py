@@ -7,21 +7,14 @@ import streamlit as st
 
 
 # Neon Ledger: dark-only. Heat runs mint -> amber -> hot pink; violet/cyan carry the brand.
-PALETTE = {
-    "dark": dict(ink="#F2F0FF", muted="#8B86A8", line="rgba(242,240,255,.12)",
-                 fine="#2EE6A6", tight="#FFC23C", cooked="#FF3D7F",
-                 accent="#7C5CFF", accent2="#35E7FF", bg="#0B0A14", surface="#15131F"),
-}
-PALETTE["light"] = PALETTE["dark"]  # dark-only: never switch to a light palette
-
-
-def palette():
-    return PALETTE["dark"]
+PALETTE = dict(ink="#F2F0FF", muted="#8B86A8", line="rgba(242,240,255,.12)",
+               fine="#2EE6A6", tight="#FFC23C", cooked="#FF3D7F",
+               accent="#7C5CFF", accent2="#35E7FF", bg="#0B0A14", surface="#15131F")
 
 
 def apply_theme():
     css = (Path(__file__).parent / "assets/styles.css").read_text(encoding="utf-8")
-    tokens = "".join(f"--{k}:{v};" for k, v in palette().items())
+    tokens = "".join(f"--{k}:{v};" for k, v in PALETTE.items())
     st.markdown(f"<style>:root{{{tokens}}}{css}</style>", unsafe_allow_html=True)
 
 
@@ -76,7 +69,7 @@ def burn_rate_line(txs, target_daily, cycle_start, cycle_end, today, balance=Non
     cumulative = _net_daily(txs).reindex(dates, fill_value=0).cumsum()
 
     fig = go.Figure()
-    colors = palette()
+    colors = PALETTE
     muted, accent, cyan = colors["muted"], colors["accent"], colors["accent2"]
 
     # Last cycle, aligned day-by-day onto this cycle's axis so the two paces sit together.

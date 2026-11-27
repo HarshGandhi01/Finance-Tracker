@@ -4,7 +4,6 @@ import hashlib
 
 from sqlalchemy import text, inspect
 import db
-from test_expected_income import database
 
 
 def payment(raw, ref=None):

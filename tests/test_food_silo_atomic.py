@@ -5,7 +5,6 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import create_engine, event
 import db
-from test_expected_income import database
 
 
 def test_two_rollovers_credit_one_day_only(tmp_path):

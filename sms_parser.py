@@ -23,8 +23,8 @@ MERCHANT_CREDIT = [
     re.compile(r"\b(?:from|by)\s+(?:VPA\s+)?([A-Za-z0-9@&_ .*\-]+?)" + END, re.I),
 ]
 DATE_PATS = [
-    (re.compile(r"(\d{1,2})[-/ ]([A-Za-z]{3})[-/ ](\d{2,4})"), "%d-%b-%y"),
-    (re.compile(r"(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})"), "%d-%m-%y"),
+    re.compile(r"(\d{1,2})[-/ ]([A-Za-z]{3})[-/ ](\d{2,4})"),
+    re.compile(r"(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})"),
 ]
 
 RULES = {
@@ -49,7 +49,7 @@ def categorize(merchant: str, direction: str) -> str:
 
 
 def _parse_date(text: str):
-    for pat, _ in DATE_PATS:
+    for pat in DATE_PATS:
         mt = pat.search(text)
         if not mt:
             continue

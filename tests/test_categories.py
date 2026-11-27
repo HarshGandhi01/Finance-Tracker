@@ -4,7 +4,6 @@ from datetime import date
 import pytest
 from sqlalchemy import text
 import db
-from test_expected_income import database
 
 
 def setup_laundry():

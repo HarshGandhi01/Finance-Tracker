@@ -74,25 +74,24 @@ class SplitTests(unittest.TestCase):
         db.delete_transaction(tx_id)
         self.assertEqual(db.get_splits(), [])
 
-    def test_one_payment_repays_several_debts_and_rest_stays_income(self):
-        # Kyan owes 300 from lunch and 100 from dinner, then sends 500: 400 debts + 100 poker.
+    def test_type_the_poker_part_and_the_rest_pays_what_they_owe(self):
+        # Kyan owes 300 from lunch and 100 from dinner, then sends 500 that includes poker.
         self.expense(splits=[('Kyan', 300)])
         db.add_transaction('2026-10-03', 'Dinner', 200, splits=[('Kyan', 100)])
-        db.add_transaction('2026-10-03', 'Kyan UPI', 500, direction='credit', category='Poker')
+        db.add_transaction('2026-10-03', 'Kyan UPI', 500, direction='credit')
         credit_id = next(t['id'] for t in db.get_transactions('2026-10') if t['direction'] == 'credit')
-        lunch, dinner = db.get_splits()
-        with self.assertRaises(ValueError):  # more than the payment: nothing is saved
-            db.apply_credit(credit_id, [(lunch['id'], 300), (dinner['id'], 100), (lunch['id'], 150)])
+        with self.assertRaises(ValueError):  # 450 left but he only owes 400: nothing is saved
+            db.split_payment(credit_id, 50, 'kyan', 'Poker')
         self.assertEqual([s['repaid'] for s in db.get_splits()], [0, 0])
-        db.apply_credit(credit_id, [(lunch['id'], 300), (dinner['id'], 100)])
-        self.assertEqual([s['repaid'] for s in db.get_splits()], [300, 100])
+        db.split_payment(credit_id, 200, 'kyan', 'Poker')  # oldest first: lunch 300, dinner 0
+        self.assertEqual([s['repaid'] for s in db.get_splits()], [300, 0])
         credit = next(t for t in db.get_transactions('2026-10') if t['id'] == credit_id)
-        self.assertAlmostEqual(credit['personal_amount'], 100)
+        self.assertEqual((credit['category'], credit['personal_amount']), ('Poker', 200))
+        db.split_payment(credit_id, 100, 'Kyan', 'Poker')  # change your mind: re-split
+        self.assertEqual([s['repaid'] for s in db.get_splits()], [300, 100])
         m = self.metrics()
         # Cash: 1000 - 600 - 200 + 500. Spending: my shares 300 + 100, minus 100 poker income.
         self.assertEqual((m['balance'], m['burn']), (700, 300))
-        db.unlink_repayment(credit_id)
-        self.assertEqual(self.metrics()['burn'], -100)
 
     def test_partial_link_from_bigger_payment_and_old_links_migrate(self):
         self.expense(splits=[('Sam', 300)])

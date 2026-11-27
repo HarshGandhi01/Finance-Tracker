@@ -67,9 +67,6 @@ def _schema():
             cents INTEGER NOT NULL CHECK(cents > 0))""",
         "CREATE INDEX IF NOT EXISTS idx_link_credit ON repayment_links(credit_id)",
         "CREATE INDEX IF NOT EXISTS idx_link_share ON repayment_links(share_id)",
-        f"""CREATE TABLE IF NOT EXISTS expected_income (
-            id {pk}, date TEXT NOT NULL, label TEXT NOT NULL,
-            amount DOUBLE PRECISION NOT NULL CHECK (amount > 0))""",
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         f"""CREATE TABLE IF NOT EXISTS unparsed_sms (
             id {pk}, raw TEXT NOT NULL, created_at TEXT NOT NULL)""",
@@ -424,12 +421,32 @@ def record_repayment(share_id, received_on, amount=None, credit_id=None):
         _link_repayment(c, share_id, credit_id, cents)
 
 
-def apply_credit(credit_id, parts):
-    """Split one received payment across several debts at once: parts = [(share_id, amount)].
-    All or nothing. Whatever isn't linked stays income in the credit's own category."""
+def split_payment(credit_id, kept, person, kept_category=None):
+    """Keep `kept` of a received payment as income (e.g. poker winnings); the rest pays off what
+    `person` owes, oldest first. Replaces earlier links on this payment, so it can be re-edited.
+    All or nothing: the rest must be fully covered by what they owe."""
     with conn() as c:
-        for share_id, amount in parts:
-            _link_repayment(c, share_id, credit_id, money_cents(amount))
+        credit = _lock_transaction(c, credit_id)
+        c.execute(text("DELETE FROM repayment_links WHERE credit_id=:i"), {'i': credit_id})
+        rest = money_cents(credit['amount']) - money_cents(kept)
+        if rest < 0:
+            raise ValueError("That's more than the whole payment.")
+        shares = _rows(c, "SELECT s.id, s.cents - COALESCE((SELECT SUM(cents) FROM repayment_links "
+                          "WHERE share_id=s.id),0) AS owed FROM expense_shares s "
+                          "JOIN transactions t ON t.id=s.transaction_id "
+                          "WHERE LOWER(s.person)=LOWER(:p) AND s.forgiven=0 AND t.date<=:d "
+                          "ORDER BY t.date, s.id", p=person.strip(), d=credit['date'])
+        for share in shares:
+            take = min(rest, share['owed'])
+            if take > 0:
+                _link_repayment(c, share['id'], credit_id, take)
+                rest -= take
+        if rest > 0:
+            raise ValueError(f"{person} only owed {(money_cents(credit['amount']) - money_cents(kept) - rest) / 100:.2f}. "
+                             f"Add the other {rest / 100:.2f} to the amount you keep.")
+        if kept_category and money_cents(kept) > 0 and kept_category in _category_names(c):
+            c.execute(text("UPDATE transactions SET category=:c WHERE id=:i"),
+                      {'c': kept_category, 'i': credit_id})
 
 
 def unlink_repayment(credit_id):
@@ -478,17 +495,6 @@ def reverse_transaction(tx_id: int) -> bool:
     opposite = "credit" if tx["direction"] == "debit" else "debit"
     return add_transaction(tx["date"], tx["merchant"], tx["amount"], direction=opposite,
                            category=tx["category"], apply_merchant_rule=False)
-
-
-def set_peer(tx_id: int, is_peer: bool):
-    with conn() as c:
-        tx = _lock_transaction(c, tx_id)
-        if bool(tx['is_peer']) == bool(is_peer):
-            return
-        _correct_silo(c, tx['date'], _food_spend(c, {**tx, 'is_peer': is_peer}) - _food_spend(c, tx))
-
-        c.execute(text("UPDATE transactions SET is_peer=:p WHERE id=:i"),
-                  {"p": int(is_peer), "i": tx_id})
 
 
 def update_category(tx_id: int, new_cat: str):
@@ -639,32 +645,6 @@ def current_balance(month: str, month_txs: list, settings: dict | None = None,
     return float(anchor) + float(net)
 
 
-def add_expected(date_, label, amount):
-    with conn() as c:
-        c.execute(text("INSERT INTO expected_income(date, label, amount) VALUES (:d, :l, :a)"),
-                  {"d": str(date_), "l": label.strip(), "a": float(amount)})
-
-
-def get_expected(month: str, as_of: date | None = None) -> list:
-    _, end_date = get_cycle_dates(month, as_of)
-    with conn() as c:
-        return _rows(c, "SELECT * FROM expected_income WHERE date<=:e ORDER BY date", e=str(end_date))
-
-
-def delete_expected(exp_id: int):
-    with conn() as c:
-        c.execute(text("DELETE FROM expected_income WHERE id=:i"), {"i": exp_id})
-
-
-def receive_expected(exp_id: int, received_on):
-    with conn() as c:
-        rows = _rows(c, "SELECT * FROM expected_income WHERE id=:i", i=exp_id)
-    if not rows:
-        return
-    add_transaction(received_on, rows[0]["label"], rows[0]["amount"], direction="credit", category="Other")
-    delete_expected(exp_id)
-
-
 def _lock_setting(c, key, default=""):
     """Portable row lock: SQLite serializes writers, Postgres locks this row."""
     c.execute(text("INSERT INTO settings(key,value) VALUES (:k,:v) "
@@ -812,22 +792,6 @@ def move_category(name, direction):
             c.execute(text("UPDATE categories SET sort_order=:o WHERE name=:n"), {"o": order, "n": item})
 
 
-def match_expected(amount: float, credit_date: date) -> bool:
-    credit_date = date.fromisoformat(str(credit_date))
-    with conn() as c:
-        _lock_setting(c, "expected_income_lock")
-        candidates = _rows(c, "SELECT * FROM expected_income WHERE date>=:s AND date<=:e",
-                           s=str(credit_date - timedelta(days=5)),
-                           e=str(credit_date + timedelta(days=5)))
-        candidates = [e for e in candidates if money_cents(e["amount"]) == money_cents(amount)]
-        if not candidates:
-            return False
-        closest = min(candidates, key=lambda e: (
-            abs((date.fromisoformat(e["date"]) - credit_date).days), e["date"], e["id"]))
-        c.execute(text("DELETE FROM expected_income WHERE id=:i"), {"i": closest["id"]})
-        return True
-
-
 def add_unparsed(raw: str):
     with conn() as c:
         c.execute(text("INSERT INTO unparsed_sms(raw, created_at) VALUES (:r, :t)"),
@@ -895,8 +859,7 @@ def update_food_silo(today: date, target_daily: float | None = None):
             current_silo += target_daily * (today - last_date).days - float(spending)
         else:
             _put_setting(c, 'food_silo_start', today_str)
-        c.execute(text("INSERT INTO settings(key,value) VALUES ('food_silo_balance',:v) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value"), {'v': str(current_silo)})
+        _put_setting(c, 'food_silo_balance', current_silo)
         c.execute(text("UPDATE settings SET value=:v WHERE key='food_silo_last_update'"), {'v': today_str})
 
 
@@ -930,14 +893,12 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     balance = current_balance(month, txs, settings, today)
     has_balance = balance is not None
     balance = balance or 0.0
-    reserved = 0.0
 
     # Food savings = eating discipline only: days × target − food spending, i.e. what you banked
     # by eating under budget. Big "pay from savings" buys do NOT reduce it (they leave your bank
     # balance instead), so eating under target can never read as negative savings.
     food_savings = float(settings.get("food_silo_balance", 0.0))
     # Spendable is just the cash in the bank: the daily allowance is balance ÷ days left.
-    spendable = balance
     safe_to_spend = balance
 
     days_remaining = days_in_cycle - elapsed_days
@@ -945,8 +906,7 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
         days_remaining = 1
 
     # The current cash balance already includes money carried over from earlier cycles.
-    daily_allowance = spendable / days_remaining
-    fun_money = daily_allowance - target_daily
+    daily_allowance = safe_to_spend / days_remaining
 
     today_str = str(today)
     today_food_spend = sum(t["personal_amount"] for t in txs
@@ -962,19 +922,17 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     food_remaining_today = target_daily - today_food_spend
     food_silo_after_today = food_savings + target_daily - today_food_spend
 
-    safe_per_meal = daily_allowance / 2
-
     # +1 because if today is the first day, elapsed is 0, but we want to divide by 1 day
     days_elapsed = max(min(elapsed_days + 1, days_in_cycle), 1)
     daily_avg = burn / days_elapsed
     days_until_broke = max(balance, 0) / daily_avg if daily_avg > 0 else None
 
     return dict(
-        has_balance=has_balance, balance=balance, burn=burn, reserved=reserved,
+        has_balance=has_balance, balance=balance, burn=burn,
         received_offsets=received, days_remaining=days_remaining, cycle_start=start_date, cycle_end=end_date,
         days_elapsed=days_elapsed, days_until_broke=days_until_broke,
-        safe_per_meal=safe_per_meal, daily_avg=daily_avg, target_daily=target_daily, txs=txs,
-        safe_to_spend=safe_to_spend, daily_allowance=daily_allowance, fun_money=fun_money,
+        daily_avg=daily_avg, target_daily=target_daily, txs=txs,
+        safe_to_spend=safe_to_spend, daily_allowance=daily_allowance,
         today_food_spend=today_food_spend, food_rollover=food_savings,
         food_silo_after_today=food_silo_after_today, food_remaining_today=food_remaining_today
     )
