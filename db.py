@@ -60,6 +60,13 @@ def _schema():
             share_id INTEGER NOT NULL REFERENCES expense_shares(id))""",
         "CREATE INDEX IF NOT EXISTS idx_share_transaction ON expense_shares(transaction_id)",
         "CREATE INDEX IF NOT EXISTS idx_repayment_share ON split_repayments(share_id)",
+        # One received payment can repay several debts in part; the rest stays income.
+        f"""CREATE TABLE IF NOT EXISTS repayment_links (
+            id {pk}, credit_id INTEGER NOT NULL REFERENCES transactions(id),
+            share_id INTEGER NOT NULL REFERENCES expense_shares(id),
+            cents INTEGER NOT NULL CHECK(cents > 0))""",
+        "CREATE INDEX IF NOT EXISTS idx_link_credit ON repayment_links(credit_id)",
+        "CREATE INDEX IF NOT EXISTS idx_link_share ON repayment_links(share_id)",
         f"""CREATE TABLE IF NOT EXISTS expected_income (
             id {pk}, date TEXT NOT NULL, label TEXT NOT NULL,
             amount DOUBLE PRECISION NOT NULL CHECK (amount > 0))""",
@@ -138,6 +145,11 @@ def init_db():
         if "from_savings" not in existing_cols:
             c.execute(text("ALTER TABLE transactions ADD COLUMN from_savings INTEGER NOT NULL DEFAULT 0"))
         c.execute(text("CREATE INDEX IF NOT EXISTS idx_tx_sms_hash ON transactions(sms_hash, created_at)"))
+        # Old whole-credit links become links for the credit's full amount (idempotent: moved, not copied).
+        c.execute(text("INSERT INTO repayment_links(credit_id,share_id,cents) "
+                       "SELECT r.credit_id, r.share_id, CAST(ROUND(t.amount*100) AS INTEGER) "
+                       "FROM split_repayments r JOIN transactions t ON t.id=r.credit_id"))
+        c.execute(text("DELETE FROM split_repayments"))
         if "forgiven" not in {col["name"] for col in inspect(c).get_columns("expense_shares")}:
             c.execute(text("ALTER TABLE expense_shares ADD COLUMN forgiven INTEGER NOT NULL DEFAULT 0"))
         _fix_from_savings_silo(c)
@@ -244,7 +256,8 @@ def get_pocket_money_dates(today: date) -> list[str]:
 
 def get_received_credits(today: date) -> list:
     with conn() as c:
-        return _rows(c, "SELECT t.*, EXISTS(SELECT 1 FROM split_repayments WHERE credit_id=t.id) AS is_repayment "
+        return _rows(c, "SELECT t.*, COALESCE((SELECT SUM(cents) FROM repayment_links WHERE credit_id=t.id),0)/100.0 AS linked, "
+                        "EXISTS(SELECT 1 FROM repayment_links WHERE credit_id=t.id) AS is_repayment "
                         "FROM transactions t WHERE direction='credit' "
                         "AND status='settled' AND date <= :d ORDER BY date DESC, id DESC", d=str(today))
 
@@ -320,7 +333,7 @@ def _save_splits(c, tx_id, splits):
     total = sum(v for _, v in cleaned)
     if total > money_cents(tx['amount']):
         raise ValueError("Other people's shares cannot exceed the payment.")
-    if _rows(c, "SELECT 1 FROM split_repayments r JOIN expense_shares s ON s.id=r.share_id "
+    if _rows(c, "SELECT 1 FROM repayment_links r JOIN expense_shares s ON s.id=r.share_id "
                 "WHERE s.transaction_id=:i", i=tx_id):
         raise ValueError("Remove linked repayments before changing this split.")
     # Backdated edits must correct food savings already rolled into the silo.
@@ -338,9 +351,9 @@ def set_splits(tx_id, splits):
 
 def get_splits(tx_id=None):
     with conn() as c:
-        return _rows(c, "SELECT s.*, t.date, t.merchant, COALESCE((SELECT SUM(t2.amount) "
-                        "FROM split_repayments r JOIN transactions t2 ON t2.id=r.credit_id "
-                        "WHERE r.share_id=s.id),0) AS repaid FROM expense_shares s "
+        return _rows(c, "SELECT s.*, t.date, t.merchant, COALESCE((SELECT SUM(r.cents) "
+                        "FROM repayment_links r WHERE r.share_id=s.id),0)/100.0 AS repaid "
+                        "FROM expense_shares s "
                         "JOIN transactions t ON t.id=s.transaction_id "
                         + ("WHERE s.transaction_id=:i " if tx_id is not None else "") +
                         "ORDER BY t.date,s.id", i=tx_id)
@@ -353,51 +366,84 @@ def forgive_all_owed():
         c.execute(text("UPDATE expense_shares SET forgiven=1 WHERE forgiven=0"))
 
 
+def _link_repayment(c, share_id, credit_id, cents):
+    """Count `cents` of a received credit as repaying one share, within what both have left."""
+    shares = _rows(c, "SELECT * FROM expense_shares WHERE id=:i", i=share_id)
+    if not shares:
+        raise ValueError("This split no longer exists.")
+    share = shares[0]
+    expense = _lock_transaction(c, share['transaction_id'])
+    if not _rows(c, "SELECT 1 FROM expense_shares WHERE id=:i", i=share_id):
+        raise ValueError("This split changed. Refresh and try again.")
+    credit = _lock_transaction(c, credit_id)
+    if credit['direction'] != 'credit' or credit['status'] != 'settled' or credit['category'] == 'Pocket Money':
+        raise ValueError("Choose a received credit that is not pocket money.")
+    if credit['date'] < expense['date']:
+        raise ValueError("Repayment date must be between the expense date and today.")
+    used = _rows(c, "SELECT COALESCE(SUM(cents),0) AS n FROM repayment_links WHERE credit_id=:i",
+                 i=credit_id)[0]['n']
+    paid = _rows(c, "SELECT COALESCE(SUM(cents),0) AS n FROM repayment_links WHERE share_id=:i",
+                 i=share_id)[0]['n']
+    if cents <= 0 or cents > share['cents'] - paid:
+        raise ValueError("Repayment must be positive and cannot exceed what is owed.")
+    if cents > money_cents(credit['amount']) - used:
+        raise ValueError(f"Only {(money_cents(credit['amount']) - used) / 100:.2f} of that payment is left to use.")
+    c.execute(text("INSERT INTO repayment_links(credit_id,share_id,cents) VALUES (:c,:s,:a)"),
+              {'c': credit_id, 's': share_id, 'a': cents})
+
+
 def record_repayment(share_id, received_on, amount=None, credit_id=None):
+    """Repay a share with a new credit, or with (part of) an existing one.
+    Linking an existing credit without an amount uses as much as both sides allow."""
     with conn() as c:
-        shares = _rows(c, "SELECT * FROM expense_shares WHERE id=:i", i=share_id)
-        if not shares:
-            raise ValueError("This split no longer exists.")
-        share = shares[0]
-        expense = _lock_transaction(c, share['transaction_id'])
-        if not _rows(c, "SELECT 1 FROM expense_shares WHERE id=:i", i=share_id):
-            raise ValueError("This split changed. Refresh and try again.")
-        if credit_id is not None:
-            credit = _lock_transaction(c, credit_id)
-            if credit['direction'] != 'credit' or credit['status'] != 'settled' or credit['category'] == 'Pocket Money':
-                raise ValueError("Choose a received credit that is not pocket money.")
-            if _rows(c, "SELECT 1 FROM split_repayments WHERE credit_id=:i", i=credit_id):
-                raise ValueError("That credit is already linked to a repayment.")
-            amount, received_on = credit['amount'], credit['date']
-        received_on = date.fromisoformat(str(received_on))
-        if received_on > today_ist() or str(received_on) < expense['date']:
-            raise ValueError("Repayment date must be between the expense date and today.")
-        cents = money_cents(amount)
-        paid = _rows(c, "SELECT COALESCE(SUM(t.amount),0) AS n FROM split_repayments r "
-                        "JOIN transactions t ON t.id=r.credit_id WHERE r.share_id=:i", i=share_id)[0]['n']
-        if cents <= 0 or cents > share['cents'] - round(paid * 100):
-            raise ValueError("Repayment must be positive and cannot exceed what is owed.")
         if credit_id is None:
+            received_on = date.fromisoformat(str(received_on))
+            shares = _rows(c, "SELECT s.person, t.date FROM expense_shares s JOIN transactions t "
+                              "ON t.id=s.transaction_id WHERE s.id=:i", i=share_id)
+            if not shares:
+                raise ValueError("This split no longer exists.")
+            if received_on > today_ist() or str(received_on) < shares[0]['date']:
+                raise ValueError("Repayment date must be between the expense date and today.")
+            cents = money_cents(amount)
+            if cents <= 0:
+                raise ValueError("Repayment must be positive and cannot exceed what is owed.")
             credit_id = c.execute(text("INSERT INTO transactions "
                 "(date,merchant,amount,direction,category,status,created_at) "
                 "VALUES (:d,:m,:a,'credit','Other','settled',:ts) RETURNING id"),
-                {'d': str(received_on), 'm': f"Repayment from {share['person']}",
+                {'d': str(received_on), 'm': f"Repayment from {shares[0]['person']}",
                  'a': cents / 100, 'ts': _now_utc()}).scalar_one()
-        c.execute(text("INSERT INTO split_repayments(credit_id,share_id) VALUES (:c,:s)"),
-                  {'c': credit_id, 's': share_id})
+        elif amount is None:
+            left = _rows(c, "SELECT CAST(ROUND(t.amount*100) AS INTEGER) - COALESCE((SELECT SUM(cents) "
+                            "FROM repayment_links WHERE credit_id=t.id),0) AS n FROM transactions t "
+                            "WHERE t.id=:i", i=credit_id)
+            owed = _rows(c, "SELECT s.cents - COALESCE((SELECT SUM(cents) FROM repayment_links "
+                            "WHERE share_id=s.id),0) AS n FROM expense_shares s WHERE s.id=:i", i=share_id)
+            cents = min(left[0]['n'] if left else 0, owed[0]['n'] if owed else 0)
+        else:
+            cents = money_cents(amount)
+        _link_repayment(c, share_id, credit_id, cents)
+
+
+def apply_credit(credit_id, parts):
+    """Split one received payment across several debts at once: parts = [(share_id, amount)].
+    All or nothing. Whatever isn't linked stays income in the credit's own category."""
+    with conn() as c:
+        for share_id, amount in parts:
+            _link_repayment(c, share_id, credit_id, money_cents(amount))
 
 
 def unlink_repayment(credit_id):
     with conn() as c:
-        c.execute(text("DELETE FROM split_repayments WHERE credit_id=:i"), {'i': credit_id})
+        c.execute(text("DELETE FROM repayment_links WHERE credit_id=:i"), {'i': credit_id})
 
 
 def get_transactions(month: str, as_of: date | None = None):
     start_date, end_date = get_cycle_dates(month, as_of)
     with conn() as c:
+        # personal_amount: a debit minus others' shares; a credit minus what repaid debts.
         return _rows(c, "SELECT t.*, amount - COALESCE((SELECT SUM(cents)/100.0 FROM expense_shares "
-                        "WHERE transaction_id=t.id),0) AS personal_amount, "
-                        "EXISTS(SELECT 1 FROM split_repayments WHERE credit_id=t.id) AS is_repayment "
+                        "WHERE transaction_id=t.id),0) - COALESCE((SELECT SUM(cents) FROM repayment_links WHERE credit_id=t.id),0)/100.0 AS personal_amount, "
+                        "EXISTS(SELECT 1 FROM repayment_links WHERE credit_id=t.id) AS is_repayment "
                         "FROM transactions t WHERE date >= :s AND date <= :e "
                         "ORDER by date DESC, id DESC",
                         s=str(start_date), e=str(end_date))
@@ -411,13 +457,13 @@ def all_transactions():
 def delete_transaction(tx_id: int):
     with conn() as c:
         tx = _lock_transaction(c, tx_id)
-        if _rows(c, "SELECT 1 FROM split_repayments r JOIN expense_shares s ON s.id=r.share_id "
+        if _rows(c, "SELECT 1 FROM repayment_links r JOIN expense_shares s ON s.id=r.share_id "
                     "WHERE s.transaction_id=:i", i=tx_id):
             raise ValueError("Remove linked repayments before deleting this expense.")
         _correct_silo(c, tx['date'], -_food_spend(c, tx))
 
         c.execute(text("DELETE FROM expense_shares WHERE transaction_id=:i"), {"i": tx_id})
-        c.execute(text("DELETE FROM split_repayments WHERE credit_id=:i"), {"i": tx_id})
+        c.execute(text("DELETE FROM repayment_links WHERE credit_id=:i"), {"i": tx_id})
         c.execute(text("DELETE FROM transactions WHERE id=:i"), {"i": tx_id})
 
 
@@ -451,7 +497,7 @@ def update_category(tx_id: int, new_cat: str):
         if new_cat not in _category_names(c):
             raise ValueError('Choose a valid category.')
         tx = _lock_transaction(c, tx_id)
-        if new_cat == 'Pocket Money' and _rows(c, "SELECT 1 FROM split_repayments WHERE credit_id=:i", i=tx_id):
+        if new_cat == 'Pocket Money' and _rows(c, "SELECT 1 FROM repayment_links WHERE credit_id=:i", i=tx_id):
             raise ValueError("A repayment cannot be pocket money.")
         _correct_silo(c, tx['date'], _food_spend(c, {**tx, 'category': new_cat}) - _food_spend(c, tx))
 
@@ -549,7 +595,7 @@ def edit_transaction(tx_id, merchant, category, remember=None, from_savings=None
         if category not in _category_names(c):
             raise ValueError('Choose a valid category.')
         tx = _lock_transaction(c, tx_id)
-        if category == 'Pocket Money' and _rows(c, 'SELECT 1 FROM split_repayments WHERE credit_id=:i', i=tx_id):
+        if category == 'Pocket Money' and _rows(c, 'SELECT 1 FROM repayment_links WHERE credit_id=:i', i=tx_id):
             raise ValueError('A repayment cannot be pocket money.')
         if remember is not None and tx['direction'] != 'debit':
             raise ValueError('Vendor rules apply to payments, not received credits.')
@@ -744,7 +790,7 @@ def delete_category(name, replacement="Other"):
         if category["name"] == target["name"]:
             raise ValueError("Choose a different replacement category.")
         if target["name"] == "Pocket Money" and _rows(c,
-                "SELECT 1 FROM transactions t JOIN split_repayments r ON r.credit_id=t.id "
+                "SELECT 1 FROM transactions t JOIN repayment_links r ON r.credit_id=t.id "
                 "WHERE LOWER(t.category)=LOWER(:n)", n=category["name"]):
             raise ValueError("Repayments cannot be moved to Pocket Money.")
         _move_category_data(c, category["name"], target["name"])
@@ -875,9 +921,9 @@ def compute_metrics(month: str, today: date, target_daily: float | None = None) 
     # "Pay from savings" purchases stay out of the cycle's spending (burn/charts); the cash
     # has already left the bank, so it shows up in the lower balance, not here.
     personal_debits = sum(t["personal_amount"] for t in txs if t["direction"] == "debit" and not t["from_savings"])
-    received = sum(t['amount'] for t in txs
+    received = sum(t['personal_amount'] for t in txs
                    if t['direction'] == 'credit' and t['status'] == 'settled'
-                   and t['category'] != 'Pocket Money' and not t['is_repayment'])
+                   and t['category'] != 'Pocket Money')
     # Pocket money funds the cycle; other received money offsets cash spent.
     burn = personal_debits - received
 

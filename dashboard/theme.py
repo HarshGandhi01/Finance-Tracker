@@ -60,8 +60,7 @@ def _net_daily(frame):
     if 'direction' in frame:
         credits = frame['direction'] == 'credit'
         offsets = credits & (frame['category'] != 'Pocket Money') & (frame['status'] == 'settled')
-        if 'is_repayment' in frame:
-            offsets &= ~frame['is_repayment'].astype(bool)
+        # personal_amount already drops the part of a credit that repaid a debt.
         frame.loc[credits & ~offsets, 'amount'] = 0
         frame.loc[offsets, 'amount'] = -frame.loc[offsets, 'amount']
     return frame.assign(date=pd.to_datetime(frame['date'])).groupby('date')['amount'].sum()

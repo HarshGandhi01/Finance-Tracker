@@ -110,7 +110,7 @@ def render_overview(db):
     # count in full; as the bank a losing night shows because payouts exceed buy-ins collected.
     poker_txs = [t for t in m["txs"] if t["category"] == "Poker"
                  and (not breakdown_month or t["date"][:7] == breakdown_month)]
-    poker_net = sum(t["amount"] if t["direction"] == "credit" else -t["amount"]
+    poker_net = sum(t["personal_amount"] if t["direction"] == "credit" else -t["amount"]
                     for t in poker_txs)
     figures = [
         ("Balance", inr(m["balance"]) if m["has_balance"] else "Not set", "In your account now"),
@@ -154,7 +154,8 @@ def render_overview(db):
         shares_by_tx.setdefault(share["transaction_id"], []).append(share)
     ledger_col, side_col = st.columns([2, 1], gap="large")
     with ledger_col:
-        transaction_list(db, txs, shares_by_tx, month, snapshot["merchant_categories"])
+        transaction_list(db, txs, shares_by_tx, month, snapshot["merchant_categories"],
+                         open_debts(snapshot["shares"], today))
     with side_col:
         repayment_editor(db, snapshot["shares"], snapshot["credits"], today)
         if current:
@@ -208,7 +209,7 @@ def poker_breakdown(poker_txs, scope_label):
     by_day = {}
     for t in poker_txs:
         by_day[t["date"]] = by_day.get(t["date"], 0) + (
-            t["amount"] if t["direction"] == "credit" else -t["amount"])
+            t["personal_amount"] if t["direction"] == "credit" else -t["amount"])
     with st.expander(f"Poker, day by day — {scope_label}"):
         st.html("".join(
             f'<div class="category-line"><span>{date.fromisoformat(d):%a, %d %b}</span>'
@@ -470,7 +471,7 @@ def split_fields(db, amount, key, existing=None):
 
 
 
-def transaction_editor(db, t, cat_options, existing_splits, rules):
+def transaction_editor(db, t, cat_options, existing_splits, rules, debts=()):
     # Rendered inline only for the row being edited, so the ledger builds 1 editor, not 25.
     with st.container(border=True):
         st.caption(f"Editing {t['merchant']}")
@@ -534,11 +535,58 @@ def transaction_editor(db, t, cat_options, existing_splits, rules):
                     st.rerun()
                 except ValueError as exc:
                     st.error(str(exc))
-        if t['is_repayment']:
-            st.caption("Split repayment · excluded from spending offsets")
-            if st.button("Unlink repayment", key=f"unlink_{t['id']}"):
-                db.unlink_repayment(t['id'])
-                st.rerun()
+        if t['direction'] == 'credit' and t['category'] != 'Pocket Money':
+            st.divider()
+            credit_debt_splitter(db, t, debts)
+
+
+def open_debts(shares, today):
+    """Shares still owed to you, with what's left on each."""
+    return [{**s, 'left': (s['cents'] - round(s['repaid'] * 100)) / 100} for s in shares
+            if s['date'] <= str(today) and not s['forgiven'] and s['cents'] - round(s['repaid'] * 100) > 0]
+
+
+def credit_debt_splitter(db, t, debts):
+    """One payment, several reasons: e.g. Kyan sends ₹500 = ₹300 he owed + ₹200 poker."""
+    repaid = round(t['amount'] - t['personal_amount'], 2)
+    free = round(t['personal_amount'], 2)
+    st.caption(f"Got {inr(t['amount'], 2)} · {inr(repaid, 2)} repaid debts · "
+               f"{inr(free, 2)} counts as {t['category']}")
+    if repaid > 0 and st.button("Undo debt repayments", key=f"unlink_{t['id']}"):
+        db.unlink_repayment(t['id'])
+        st.session_state['notice'] = 'Repayments removed. The full amount counts as income again.'
+        st.rerun()
+    debts = [d for d in debts if d['date'] <= t['date']]
+    if free <= 0 or not debts:
+        return
+    by_id = {d['id']: d for d in debts}
+    picked = st.multiselect(
+        "Part of this paid back money owed", list(by_id), key=f"debts_{t['id']}",
+        format_func=lambda i: f"{by_id[i]['person']} · {inr(by_id[i]['left'], 2)} for {by_id[i]['merchant']}",
+        placeholder="Pick what it covered")
+    parts, left = [], free
+    for i in picked:
+        amount = st.number_input(f"From {by_id[i]['person']} for {by_id[i]['merchant']} (₹)",
+                                 min_value=0.0, max_value=float(by_id[i]['left']),
+                                 value=float(min(by_id[i]['left'], max(left, 0))), step=1.0,
+                                 format="%.2f", key=f"debt_amt_{t['id']}_{i}")
+        parts.append((i, amount))
+        left = round(left - amount, 2)
+    if not picked:
+        return
+    if left < 0:
+        st.error(f"That's {inr(-left, 2)} more than this payment has left.")
+    else:
+        st.caption(f"{inr(left, 2)} stays as {t['category']}.")
+    if st.button("Save repayments", key=f"apply_{t['id']}", type="primary",
+                 disabled=left < 0 or not any(a > 0 for _, a in parts)):
+        try:
+            db.apply_credit(t['id'], [(i, a) for i, a in parts if a > 0])
+            st.session_state['notice'] = 'Repayments saved.'
+            st.session_state.pop('ledger_edit', None)
+            st.rerun()
+        except ValueError as exc:
+            st.error(str(exc))
 
 
 @st.fragment
@@ -592,7 +640,8 @@ def repayment_editor(db, shares, received_credits, today):
         outstanding = [s for s in shares if s['date'] <= str(today) and not s['forgiven']
                        and s['cents'] - round(s['repaid'] * 100) > 0]
         st.metric("Outstanding across all cycles", inr(sum(s['cents'] / 100 - s['repaid'] for s in outstanding), 2))
-        st.caption("Link repayments already in your records to avoid adding the money twice.")
+        st.caption("Link repayments already in your records to avoid adding the money twice. "
+                   "One payment can cover several debts; open it in Transactions to split it.")
         if not outstanding:
             st.caption("Nobody owes you anything. Split a payment from its edit menu to track it here.")
         else:
@@ -612,13 +661,21 @@ def repayment_editor(db, shares, received_credits, today):
                 repayment_amount = remaining
                 repayment_date = today
                 if method == "Link existing credit":
-                    available = [t for t in received_credits
-                                 if t['category'] != 'Pocket Money' and not t['is_repayment'] and t['date'] >= s['date']
-                                 and db.money_cents(t['amount']) <= db.money_cents(remaining)]
-                    options = {t['id']: t for t in available}
+                    options = {t['id']: {**t, 'free': round(t['amount'] - t['linked'], 2)}
+                               for t in received_credits
+                               if t['category'] != 'Pocket Money' and t['date'] >= s['date']
+                               and t['amount'] - t['linked'] > 0.005}
                     credit_id = st.selectbox("Received credit", list(options), index=None,
-                        format_func=lambda i: f"{options[i]['date']} · {options[i]['merchant']} · {inr(options[i]['amount'], 2)}",
+                        format_func=lambda i: f"{options[i]['date']} · {options[i]['merchant']} · "
+                                              f"{inr(options[i]['free'], 2)} unused",
                         key=f"repay_credit_{s['id']}")
+                    if credit_id is not None:
+                        # Part of a bigger payment is fine; the rest keeps the payment's category.
+                        repayment_amount = st.number_input(
+                            "How much of it was for this (₹)", min_value=0.01,
+                            max_value=float(min(remaining, options[credit_id]['free'])),
+                            value=float(min(remaining, options[credit_id]['free'])), step=1.0,
+                            key=f"repay_part_{s['id']}_{credit_id}")
                 else:
                     repayment_amount = st.number_input("Amount received (₹)", min_value=0.01,
                         max_value=remaining, value=remaining, step=1.0, key=f"repay_amount_{s['id']}")
@@ -628,6 +685,7 @@ def repayment_editor(db, shares, received_credits, today):
                              disabled=method == "Link existing credit" and credit_id is None):
                     try:
                         db.record_repayment(s['id'], repayment_date, repayment_amount, credit_id)
+                        st.session_state['notice'] = 'Repayment saved.'
                         st.rerun()
                     except ValueError as exc:
                         st.error(str(exc))
@@ -636,7 +694,7 @@ def repayment_editor(db, shares, received_credits, today):
 
 
 @st.fragment
-def transaction_list(db, txs, shares_by_tx, month, rules):
+def transaction_list(db, txs, shares_by_tx, month, rules, debts=()):
     with st.container(border=False, key='ledger'):
         title, search, category = st.columns([2, 2, 1.2], vertical_alignment='center')
         with title:
@@ -669,22 +727,24 @@ def transaction_list(db, txs, shares_by_tx, month, rules):
             if t['date'] != previous_day:
                 st.html(f'<p class="day-label">{date.fromisoformat(t["date"]):%A, %d %b}</p>')
                 previous_day = t['date']
-            ledger_row(db, t, cat_options, shares_by_tx.get(t['id'], []), rules)
+            ledger_row(db, t, cat_options, shares_by_tx.get(t['id'], []), rules, debts)
         st.caption(f'Showing {start + 1}–{min(start + page_size, len(sorted_txs))} of {len(sorted_txs)} transactions')
 
 
 @st.fragment
-def ledger_row(db, t, cat_options, existing_splits, rules):
+def ledger_row(db, t, cat_options, existing_splits, rules, debts=()):
     # Each row is its own fragment: opening/closing the editor reruns only this row, not all 25.
     sign = '+' if t['direction'] == 'credit' else '−'
     tone = 'credit' if t['direction'] == 'credit' else 'debit'
     detail = ''
     if t['from_savings']:
         detail = 'From savings'
+    elif t['direction'] == 'credit' and t['is_repayment']:
+        repaid = t['amount'] - t['personal_amount']
+        detail = (f"{inr(repaid, 2)} repaid debts" if t['personal_amount'] > 0.005
+                  else 'Split repayment')
     elif t['personal_amount'] != t['amount']:
         detail = f"Your share {inr(t['personal_amount'], 2)}"
-    elif t['is_repayment']:
-        detail = 'Split repayment'
     elif t['direction'] == 'debit' and db.normalize_merchant(t['merchant']) in rules:
         detail = 'Vendor rule saved'
     with st.container(key=f"ledger_row_{t['id']}"):
@@ -698,6 +758,6 @@ def ledger_row(db, t, cat_options, existing_splits, rules):
             st.session_state['ledger_edit'] = (
                 None if st.session_state.get('ledger_edit') == t['id'] else t['id'])
         if st.session_state.get('ledger_edit') == t['id']:
-            transaction_editor(db, t, cat_options, existing_splits, rules)
+            transaction_editor(db, t, cat_options, existing_splits, rules, debts)
 
 

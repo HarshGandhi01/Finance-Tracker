@@ -74,6 +74,45 @@ class SplitTests(unittest.TestCase):
         db.delete_transaction(tx_id)
         self.assertEqual(db.get_splits(), [])
 
+    def test_one_payment_repays_several_debts_and_rest_stays_income(self):
+        # Kyan owes 300 from lunch and 100 from dinner, then sends 500: 400 debts + 100 poker.
+        self.expense(splits=[('Kyan', 300)])
+        db.add_transaction('2026-10-03', 'Dinner', 200, splits=[('Kyan', 100)])
+        db.add_transaction('2026-10-03', 'Kyan UPI', 500, direction='credit', category='Poker')
+        credit_id = next(t['id'] for t in db.get_transactions('2026-10') if t['direction'] == 'credit')
+        lunch, dinner = db.get_splits()
+        with self.assertRaises(ValueError):  # more than the payment: nothing is saved
+            db.apply_credit(credit_id, [(lunch['id'], 300), (dinner['id'], 100), (lunch['id'], 150)])
+        self.assertEqual([s['repaid'] for s in db.get_splits()], [0, 0])
+        db.apply_credit(credit_id, [(lunch['id'], 300), (dinner['id'], 100)])
+        self.assertEqual([s['repaid'] for s in db.get_splits()], [300, 100])
+        credit = next(t for t in db.get_transactions('2026-10') if t['id'] == credit_id)
+        self.assertAlmostEqual(credit['personal_amount'], 100)
+        m = self.metrics()
+        # Cash: 1000 - 600 - 200 + 500. Spending: my shares 300 + 100, minus 100 poker income.
+        self.assertEqual((m['balance'], m['burn']), (700, 300))
+        db.unlink_repayment(credit_id)
+        self.assertEqual(self.metrics()['burn'], -100)
+
+    def test_partial_link_from_bigger_payment_and_old_links_migrate(self):
+        self.expense(splits=[('Sam', 300)])
+        db.add_transaction('2026-10-03', 'Sam UPI', 500, direction='credit', category='Poker')
+        credit_id = db.get_received_credits(date(2026, 10, 3))[0]['id']
+        share = db.get_splits()[0]
+        db.record_repayment(share['id'], '2026-10-03', credit_id=credit_id)  # uses what's owed: 300
+        self.assertEqual(db.get_splits()[0]['repaid'], 300)
+        self.assertEqual(db.get_received_credits(date(2026, 10, 3))[0]['linked'], 300)
+        # A database from before partial links: one whole-credit row in the old table.
+        db.unlink_repayment(credit_id)
+        with db.conn() as c:
+            c.execute(db.text("INSERT INTO split_repayments(credit_id,share_id) VALUES (:c,:s)"),
+                      {'c': credit_id, 's': share['id']})
+        db._INITED = False
+        db.init_db()
+        db._INITED = False
+        db.init_db()  # running twice must not double the link
+        self.assertEqual(db.get_received_credits(date(2026, 10, 3))[0]['linked'], 500)
+
     def test_invalid_splits_are_atomic_and_existing_expense_can_be_unsplit(self):
         for splits in [[('Sam', 601)], [('Sam', 0)], [('', 20)], [('Sam', 1.001)],
                        [('Sam', 10), ('sam', 10)], [('Sam', float('nan'))]]:
@@ -136,6 +175,7 @@ class SplitDashboardTests(unittest.TestCase):
                     cached.ENGINE.dispose()
                 try:
                     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'dashboard/app.py'), default_timeout=30).run()
+                    app.button(key=f'edit_{tx_id}').click().run()  # editors open on demand
                     app.checkbox(key=f'split_{tx_id}').check().run()
                     app.text_input(key=f'names_{tx_id}').set_value('Sam').run()
                     app.radio(key=f'mode_{tx_id}').set_value('Custom shares').run()
@@ -171,14 +211,14 @@ class SplitDashboardTests(unittest.TestCase):
                         self.assertEqual(splits_read.call_count, 1)
                         self.assertEqual(credits_read.call_count, 1)
                     transactions = db.get_transactions(str(today)[:7])
-                    self.assertEqual(len([b for b in app.button if b.label == 'Delete']), len(transactions))
+                    self.assertEqual(len([b for b in app.button if b.label == 'Edit']), len(transactions))
                     for i in range(8):
                         db.add_transaction(today, f'Extra {i}', 10)
                     app.run()
-                    self.assertEqual(len([b for b in app.button if b.label == 'Delete']), 25)
+                    self.assertEqual(len([b for b in app.button if b.label == 'Edit']), 25)
                     next(s for s in app.selectbox if s.label == 'Transaction page').set_value(2).run()
                     self.assertEqual(list(app.exception), [])
-                    self.assertEqual(len([b for b in app.button if b.label == 'Delete']), 6)
+                    self.assertEqual(len([b for b in app.button if b.label == 'Edit']), 6)
                 finally:
                     cached = sys.modules.pop('_finance_tracker_dashboard_db', None)
                     if cached:
